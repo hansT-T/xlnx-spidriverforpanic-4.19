@@ -34,6 +34,68 @@ struct m25p {
 	struct spi_nor		spi_nor;
 };
 
+static int m25p80_panic_read_reg(struct spi_nor *nor, u8 code, u8 *val,
+				 int len)
+{
+	struct m25p *flash = nor->priv;
+	struct spi_mem_op op = SPI_MEM_OP(
+		SPI_MEM_OP_CMD(code, 1),
+		SPI_MEM_OP_NO_ADDR,
+		SPI_MEM_OP_NO_DUMMY,
+		SPI_MEM_OP_DATA_IN(len, val, 1));
+
+	return zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
+}
+
+static int m25p80_panic_write_reg(struct spi_nor *nor, u8 opcode, u8 *buf,
+				  int len)
+{
+	struct m25p *flash = nor->priv;
+	struct spi_mem_op op = SPI_MEM_OP(
+		SPI_MEM_OP_CMD(opcode, 1),
+		SPI_MEM_OP_NO_ADDR,
+		SPI_MEM_OP_NO_DUMMY,
+		SPI_MEM_OP_DATA_OUT(len, buf, 1));
+
+	return zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
+}
+
+static ssize_t m25p80_panic_read(struct spi_nor *nor, loff_t from,
+				 size_t len, u8 *buf)
+{
+	struct m25p *flash = nor->priv;
+	struct spi_mem_op op = SPI_MEM_OP(
+		SPI_MEM_OP_CMD(SPINOR_OP_READ_4B, 1),
+		SPI_MEM_OP_ADDR(4, from, 1),
+		SPI_MEM_OP_NO_DUMMY,
+		SPI_MEM_OP_DATA_IN(len, buf, 1));
+	int ret;
+
+	ret = zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
+	if (ret)
+		return ret;
+
+	return len;
+}
+
+static ssize_t m25p80_panic_write(struct spi_nor *nor, loff_t to,
+				  size_t len, const u8 *buf)
+{
+	struct m25p *flash = nor->priv;
+	struct spi_mem_op op = SPI_MEM_OP(
+		SPI_MEM_OP_CMD(SPINOR_OP_PP_4B, 1),
+		SPI_MEM_OP_ADDR(4, to, 1),
+		SPI_MEM_OP_NO_DUMMY,
+		SPI_MEM_OP_DATA_OUT(len, buf, 1));
+	int ret;
+
+	ret = zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
+	if (ret)
+		return ret;
+
+	return len;
+}
+
 static int m25p80_read_reg(struct spi_nor *nor, u8 code, u8 *val, int len)
 {
 	struct m25p *flash = nor->priv;
