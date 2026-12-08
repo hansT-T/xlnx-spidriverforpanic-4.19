@@ -27,6 +27,7 @@
 #include <linux/spi/spi-mem.h>
 #include <linux/spi/flash.h>
 #include <linux/mtd/spi-nor.h>
+#include <linux/firmware/xlnx-zynqmp.h>
 
 struct m25p {
 	struct spi_mem		*spimem;

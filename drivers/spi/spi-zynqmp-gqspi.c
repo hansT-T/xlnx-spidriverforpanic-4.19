@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/spi/spi.h>
+#include <linux/spi/spi-mem.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/firmware/xlnx-zynqmp.h>
@@ -566,31 +567,14 @@ static void zynqmp_qspi_chipselect(struct spi_device *qspi, bool is_high)
 static int zynqmp_qspi_panic_chipselect(struct spi_device *qspi, bool is_high)
 {
 	struct zynqmp_qspi *xqspi = spi_master_get_devdata(qspi->master);
-	ulong timeout;
+	unsigned int timeout;
 	u32 genfifoentry = 0x0, statusreg;
 
-	genfifoentry |= GQSPI_GENFIFO_MODE_SPI;
-
-	if (qspi->master->flags & SPI_MASTER_BOTH_CS) {
-		zynqmp_gqspi_selectslave(xqspi,
-			GQSPI_SELECT_FLASH_CS_BOTH,
-			GQSPI_SELECT_FLASH_BUS_BOTH);
-	} else if (qspi->master->flags & SPI_MASTER_U_PAGE) {
-		zynqmp_gqspi_selectslave(xqspi,
-			GQSPI_SELECT_FLASH_CS_UPPER,
-			GQSPI_SELECT_FLASH_BUS_LOWER);
-	} else {
-		zynqmp_gqspi_selectslave(xqspi,
-			GQSPI_SELECT_FLASH_CS_LOWER,
-			GQSPI_SELECT_FLASH_BUS_LOWER);
-	}
-
-	genfifoentry |= xqspi->genfifobus;
+	genfifoentry |= GQSPI_GENFIFO_MODE_SPI | GQSPI_GENFIFO_BUS_LOWER;
 
 	if (!is_high) {
-		genfifoentry |= xqspi->genfifocs;
+		genfifoentry |= GQSPI_GENFIFO_CS_LOWER;
 		genfifoentry |= GQSPI_GENFIFO_CS_SETUP;
-		xqspi->isinstr = true;
 	} else {
 		genfifoentry |= GQSPI_GENFIFO_CS_HOLD;
 	}
@@ -712,7 +696,8 @@ static void zynqmp_qspi_filltxfifo(struct zynqmp_qspi *xqspi, int size)
 	u32 count = 0, intermediate;
 
 	while ((xqspi->bytes_to_transfer > 0) && (count < size)) {
-		memcpy(&intermediate, xqspi->txbuf, 4);
+		intermediate = 0;
+		memcpy(&intermediate, xqspi->txbuf, min_t(int, 4, xqspi->bytes_to_transfer));
 		zynqmp_gqspi_write(xqspi, GQSPI_TXD_OFST, intermediate);
 
 		if (xqspi->bytes_to_transfer >= 4) {
@@ -1147,6 +1132,151 @@ static int zynqmp_qspi_start_transfer(struct spi_master *master,
 	}
 
 	return transfer->len;
+}
+
+static int zynqmp_qspi_panic_start_transfer(struct spi_device *qspi, struct spi_transfer *transfer)
+{
+	struct zynqmp_qspi *xqspi = spi_master_get_devdata(qspi->master);
+	u32 genfifoentry = GQSPI_GENFIFO_CS_LOWER | GQSPI_GENFIFO_BUS_LOWER;
+	u32 transfer_len;
+	u32 statusreg, data;
+	unsigned int timeout;
+	unsigned int nbytes;
+
+	transfer_len = transfer->len;
+	xqspi->txbuf = transfer->tx_buf;
+	xqspi->rxbuf = transfer->rx_buf;
+
+	if ((xqspi->txbuf != NULL) && (xqspi->rxbuf == NULL)) {
+		genfifoentry &= ~GQSPI_GENFIFO_RX;
+		genfifoentry |= GQSPI_GENFIFO_DATA_XFER;
+		genfifoentry |= GQSPI_GENFIFO_TX;
+		genfifoentry |= zynqmp_qspi_selectspimode(xqspi, transfer->tx_nbits);
+		xqspi->bytes_to_transfer = transfer_len;
+		xqspi->bytes_to_receive = 0;
+		zynqmp_qspi_filltxfifo(xqspi, GQSPI_TXD_DEPTH);
+	} else if ((xqspi->txbuf == NULL) && (xqspi->rxbuf != NULL)) {
+		genfifoentry &= ~GQSPI_GENFIFO_TX;
+		genfifoentry |= GQSPI_GENFIFO_DATA_XFER;
+		genfifoentry |= GQSPI_GENFIFO_RX;
+		genfifoentry |= zynqmp_qspi_selectspimode(xqspi, transfer->rx_nbits);
+		xqspi->bytes_to_transfer = 0;
+		xqspi->bytes_to_receive = transfer_len;
+	} else {
+		return -EINVAL;
+	}
+
+	if (transfer_len < GQSPI_GENFIFO_IMM_DATA_MASK) {
+		genfifoentry &= ~GQSPI_GENFIFO_IMM_DATA_MASK;
+		genfifoentry |= transfer_len;
+		zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
+	} else {
+		int tempcount = transfer_len;
+		u32 exponent = 8;
+		u8 imm_data = tempcount & GQSPI_GENFIFO_IMM_DATA_MASK;
+		tempcount &= ~GQSPI_GENFIFO_IMM_DATA_MASK;
+		while (tempcount) {
+			if (tempcount & GQSPI_GENFIFO_EXP_START) {
+				genfifoentry |= GQSPI_GENFIFO_EXP;
+				genfifoentry &= ~GQSPI_GENFIFO_IMM_DATA_MASK;
+				genfifoentry |= exponent;
+				zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
+			}
+			tempcount >>= 1;
+			exponent++;
+		}
+		if (imm_data) {
+			genfifoentry &= ~GQSPI_GENFIFO_EXP;
+			genfifoentry &= ~GQSPI_GENFIFO_IMM_DATA_MASK;
+			genfifoentry |= imm_data;
+			zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
+		}
+	}
+
+	if (xqspi->rxbuf) {
+		zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, 0);
+	}
+
+	zynqmp_gqspi_write(xqspi, GQSPI_CONFIG_OFST, zynqmp_gqspi_read(xqspi, GQSPI_CONFIG_OFST) | GQSPI_CFG_START_GEN_FIFO_MASK);
+
+	timeout = 1000;
+	while (timeout) {
+		statusreg = zynqmp_gqspi_read(xqspi, GQSPI_ISR_OFST);
+		if (xqspi->bytes_to_transfer && (statusreg & GQSPI_ISR_TXNOT_FULL_MASK)) {
+			zynqmp_qspi_filltxfifo(xqspi, GQSPI_TX_FIFO_FILL);
+			continue;
+		}
+		if (xqspi->bytes_to_receive && !(statusreg & GQSPI_ISR_RXEMPTY_MASK)) {
+			data = zynqmp_gqspi_read(xqspi, GQSPI_RXD_OFST);
+			nbytes = min_t(unsigned int, xqspi->bytes_to_receive, sizeof(data));
+			zynqmp_qspi_copy_read_data(xqspi, data, nbytes);
+			continue;
+		}
+		if (!xqspi->bytes_to_transfer && !xqspi->bytes_to_receive &&
+		    (statusreg & GQSPI_IRQ_MASK) == GQSPI_IRQ_MASK) {
+				return 0;
+		}
+		timeout--;
+		cpu_relax();
+	}
+	dev_err(xqspi->dev, "transfer timed out\n");
+	return -ETIMEDOUT;
+}
+
+static int zynqmp_qspi_panic_transfer(struct spi_device *qspi, struct spi_transfer *xfers, unsigned int nxfers)
+{
+	unsigned int i;
+	int ret, cs_ret;
+
+	if (!nxfers)
+		return -EINVAL;
+
+	ret = zynqmp_qspi_panic_chipselect(qspi, false);
+
+	for (i = 0; i < nxfers && !ret; i++)
+		ret = zynqmp_qspi_panic_start_transfer(qspi, &xfers[i]);
+
+	cs_ret = zynqmp_qspi_panic_chipselect(qspi, true);
+
+	return ret ? ret : cs_ret;
+}
+
+int zynqmp_gqspi_panic_exec_op(struct spi_mem *mem, struct spi_mem_op *op)
+{
+	struct spi_device *qspi = mem->spi;
+	struct spi_transfer xfers[3] = {};
+	u8 tmpbuf[8];
+	unsigned int xferops = 0;
+	unsigned int i;
+
+	tmpbuf[0] = op->cmd.opcode;
+	xfers[xferops].tx_buf = tmpbuf;
+	xfers[xferops].len = sizeof(op->cmd.opcode);
+	xfers[xferops].tx_nbits = op->cmd.buswidth;
+	xferops++;
+
+	if (op->addr.nbytes) {
+		for (i = 0; i < op->addr.nbytes; i++)
+			tmpbuf[i + 1] = op->addr.val >> (8 * (op->addr.nbytes - 1 - i));
+		xfers[xferops].tx_buf = tmpbuf + 1;
+		xfers[xferops].len = op->addr.nbytes;
+		xfers[xferops].tx_nbits = op->addr.buswidth;
+		xferops++; 
+	}
+
+	if (op->data.nbytes) {
+		if (op->data.dir == SPI_MEM_DATA_IN) {
+			xfers[xferops].rx_buf = op->data.buf.in;
+			xfers[xferops].rx_nbits = op->data.buswidth;
+		} else {
+			xfers[xferops].tx_buf = op->data.buf.out;
+			xfers[xferops].tx_nbits = op->data.buswidth;
+		}
+		xfers[xferops].len = op->data.nbytes;
+		xferops++;
+	}
+
+	return zynqmp_qspi_panic_transfer(qspi, xfers, xferops);
 }
 
 /**
