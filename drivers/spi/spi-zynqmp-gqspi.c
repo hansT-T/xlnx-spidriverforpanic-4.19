@@ -113,6 +113,7 @@
 #define GQSPI_CFG_MODE_EN_DMA_MASK		0x80000000
 #define GQSPI_ISR_IDR_MASK			0x00000994
 #define GQSPI_QSPIDMA_DST_I_EN_DONE_MASK	0x00000002
+#define GQSPI_QSPIDMA_DST_I_STS_BUSY_MASK	0x00000001
 #define GQSPI_QSPIDMA_DST_I_STS_DONE_MASK	0x00000002
 #define GQSPI_IRQ_MASK				0x00000980
 
@@ -1277,6 +1278,11 @@ int zynqmp_gqspi_panic_exec_op(struct spi_mem *mem, struct spi_mem_op *op)
 	}
 
 	return zynqmp_qspi_panic_transfer(qspi, xfers, xferops);
+}
+
+int zynqmp_gqspi_panic_begin(struct spi_device *spi)
+{
+	
 }
 
 /**

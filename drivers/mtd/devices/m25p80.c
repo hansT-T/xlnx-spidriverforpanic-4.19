@@ -28,10 +28,12 @@
 #include <linux/spi/flash.h>
 #include <linux/mtd/spi-nor.h>
 #include <linux/firmware/xlnx-zynqmp.h>
+#include <linux/delay.h>
 
 struct m25p {
 	struct spi_mem		*spimem;
 	struct spi_nor		spi_nor;
+	atomic_t		panic_writing;
 };
 
 static int m25p80_panic_read_reg(struct spi_nor *nor, u8 code, u8 *val,
@@ -94,6 +96,111 @@ static ssize_t m25p80_panic_write(struct spi_nor *nor, loff_t to,
 		return ret;
 
 	return len;
+}
+
+static int m25p80_panic_nor_write(struct mtd_info *mtd, loff_t to, size_t len,
+				 size_t *retlen, const u_char *buf)
+{
+	struct spi_nor *nor = mtd->priv;
+	struct m25p *flash = nor->priv;
+	int ret;
+	size_t remaining = len;
+	size_t page_offset, chunk;
+	u8 snor_status;
+	u8 verify[256];
+	ssize_t n;
+	unsigned int i;
+
+	*retlen = 0;
+	if (!len)
+		return 0;
+	
+	if (!buf || to < 0 || to >= mtd->size || len > mtd->size - to)
+		return -EINVAL;
+	
+	if (atomic_cmpxchg(&flash->panic_writing, 0, 1)) {
+		dev_err(&nor->dev, "panic write already in progress\n");
+		return -EBUSY;
+	}
+
+	ret = zynqmp_gqspi_panic_begin(nor->spi);
+
+	ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
+	if (ret) {
+		dev_err(&nor->dev, "error %d reading status register\n", ret);
+		goto out;
+	}
+	if (snor_status & SR_WIP) {
+		dev_err(&nor->dev, "flash is busy, cannot write\n");
+		ret = -EBUSY;
+		goto out;
+	}
+
+	while (remaining) {
+		page_offset = to % nor->page_size;
+		chunk = min_t(size_t, remaining, nor->page_size - page_offset);
+		
+		ret = m25p80_panic_write_reg(nor, SPINOR_OP_WREN, &snor_status, 0);
+		if (ret) {
+			dev_err(&nor->dev, "error %d enabling write\n", ret);
+			goto out;
+		}
+		ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
+		if (ret) {
+			dev_err(&nor->dev, "error %d reading status register\n", ret);
+			goto out;
+		}
+		if (!(snor_status & SR_WEL)) {
+			dev_err(&nor->dev, "error %d enabling write\n", ret);
+			ret = -EIO;
+			goto out;
+		}
+
+		n = m25p80_panic_write(nor, to, chunk, buf);
+		if (n != (ssize_t)chunk) {
+			ret = n < 0 ? n : -EIO;
+			goto out;
+		}
+		for (i = 0; i < 200; i++) {
+			ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
+			if (ret)
+				goto out;
+
+			if (!(snor_status & SR_WIP))
+				break;
+
+			udelay(10);
+		}
+		if (i == 200) {
+			ret = -ETIMEDOUT;
+			goto out;
+		}
+
+		n = m25p80_panic_read(nor, to, chunk, verify);
+		if (n < 0) {
+			ret = n;
+			goto out;
+		}
+
+		if (n != (ssize_t)chunk) {
+			ret = -EIO;
+			goto out;
+		}
+
+		if (memcmp(verify, buf, chunk) != 0) {
+			ret = -EIO;
+			goto out;
+		}
+
+		*retlen += chunk;
+		remaining -= chunk;
+		to += chunk;
+		buf += chunk;
+	}
+	ret = 0;
+out:
+	atomic_set(&flash->panic_writing, 0);
+	return ret;
 }
 
 static int m25p80_read_reg(struct spi_nor *nor, u8 code, u8 *val, int len)
@@ -264,6 +371,7 @@ static int m25p_probe(struct spi_mem *spimem)
 
 	spi_mem_set_drvdata(spimem, flash);
 	flash->spimem = spimem;
+	atomic_set(&flash->panic_writing, 0);
 	nor->spi = spi;
 
 	if (spi->mode & SPI_RX_OCTAL) {
