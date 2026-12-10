@@ -23,10 +23,11 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/spi/spi.h>
-#include <linux/spi/spi-mem.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <linux/firmware/xlnx-zynqmp.h>
+#include <linux/spi/spi-mem.h>
+#include <linux/delay.h>
 
 /* Generic QSPI register offsets */
 #define GQSPI_CONFIG_OFST		0x00000100
@@ -110,10 +111,10 @@
 #define GQSPI_IER_TXEMPTY_MASK			0x00000100
 #define GQSPI_QSPIDMA_DST_INTR_ALL_MASK		0x000000FE
 #define GQSPI_QSPIDMA_DST_STS_WTC		0x0000E000
+#define GQSPI_QSPIDMA_DST_STS_BUSY_MASK	0x00000001
 #define GQSPI_CFG_MODE_EN_DMA_MASK		0x80000000
 #define GQSPI_ISR_IDR_MASK			0x00000994
 #define GQSPI_QSPIDMA_DST_I_EN_DONE_MASK	0x00000002
-#define GQSPI_QSPIDMA_DST_I_STS_BUSY_MASK	0x00000001
 #define GQSPI_QSPIDMA_DST_I_STS_DONE_MASK	0x00000002
 #define GQSPI_IRQ_MASK				0x00000980
 
@@ -565,45 +566,6 @@ static void zynqmp_qspi_chipselect(struct spi_device *qspi, bool is_high)
 		dev_err(xqspi->dev, "Chip select timed out\n");
 }
 
-static int zynqmp_qspi_panic_chipselect(struct spi_device *qspi, bool is_high)
-{
-	struct zynqmp_qspi *xqspi = spi_master_get_devdata(qspi->master);
-	unsigned int timeout;
-	u32 genfifoentry = 0x0, statusreg;
-
-	genfifoentry |= GQSPI_GENFIFO_MODE_SPI | GQSPI_GENFIFO_BUS_LOWER;
-
-	if (!is_high) {
-		genfifoentry |= GQSPI_GENFIFO_CS_LOWER;
-		genfifoentry |= GQSPI_GENFIFO_CS_SETUP;
-	} else {
-		genfifoentry |= GQSPI_GENFIFO_CS_HOLD;
-	}
-
-	zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
-
-	/* Manually start the generic FIFO command */
-	zynqmp_gqspi_write(xqspi, GQSPI_CONFIG_OFST,
-			zynqmp_gqspi_read(xqspi, GQSPI_CONFIG_OFST) |
-			GQSPI_CFG_START_GEN_FIFO_MASK);
-
-	timeout = 1000;
-
-	/* Wait until the generic FIFO command is empty */
-	do {
-		statusreg = zynqmp_gqspi_read(xqspi, GQSPI_ISR_OFST);
-
-		if ((statusreg & GQSPI_ISR_GENFIFOEMPTY_MASK) &&
-			(statusreg & GQSPI_ISR_TXEMPTY_MASK))
-			return 0;
-		cpu_relax();
-	} while (--timeout);
-
-	dev_err(xqspi->dev, "Chip select timed out\n");
-	return -ETIMEDOUT;
-}
-
-
 /**
  * zynqmp_qspi_setup_transfer -	Configure QSPI controller for specified
  *				transfer
@@ -698,7 +660,7 @@ static void zynqmp_qspi_filltxfifo(struct zynqmp_qspi *xqspi, int size)
 
 	while ((xqspi->bytes_to_transfer > 0) && (count < size)) {
 		intermediate = 0;
-		memcpy(&intermediate, xqspi->txbuf, min_t(int, 4, xqspi->bytes_to_transfer));
+		memcpy(&intermediate, xqspi->txbuf, min_t(int, xqspi->bytes_to_transfer, 4));
 		zynqmp_gqspi_write(xqspi, GQSPI_TXD_OFST, intermediate);
 
 		if (xqspi->bytes_to_transfer >= 4) {
@@ -1135,7 +1097,45 @@ static int zynqmp_qspi_start_transfer(struct spi_master *master,
 	return transfer->len;
 }
 
-static int zynqmp_qspi_panic_start_transfer(struct spi_device *qspi, struct spi_transfer *transfer)
+/* ----------------------------------- panic write 接口实现 ------------------------------------------------------------- */
+
+static int zynqmp_gqspi_panic_chipselect(struct spi_device *qspi, bool is_high)
+{
+	struct zynqmp_qspi *xqspi = spi_master_get_devdata(qspi->master);
+	ulong timeout;
+	u32 genfifoentry = 0x0, statusreg;
+
+	genfifoentry |= GQSPI_GENFIFO_MODE_SPI | GQSPI_GENFIFO_BUS_LOWER;
+	
+	if (!is_high) {
+		genfifoentry |= GQSPI_GENFIFO_CS_LOWER | GQSPI_GENFIFO_CS_SETUP;
+	} else {
+		genfifoentry |= GQSPI_GENFIFO_CS_HOLD;
+	}
+
+	zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
+
+	/* Manually start the generic FIFO command */
+	zynqmp_gqspi_write(xqspi, GQSPI_CONFIG_OFST,
+			zynqmp_gqspi_read(xqspi, GQSPI_CONFIG_OFST) |
+			GQSPI_CFG_START_GEN_FIFO_MASK);
+	
+	timeout = 1000;
+
+	do {
+		statusreg = zynqmp_gqspi_read(xqspi, GQSPI_ISR_OFST);
+		
+		if ((statusreg & GQSPI_ISR_GENFIFOEMPTY_MASK) &&
+			(statusreg & GQSPI_ISR_TXEMPTY_MASK))
+			return 0;
+		cpu_relax();
+	} while (--timeout);
+
+	dev_err(xqspi->dev, "[mtdoops]: Chip select timed out\n");
+	return -ETIMEDOUT;
+}
+
+static int zynqmp_gqspi_panic_start_transfer(struct spi_device *qspi, struct spi_transfer *transfer)
 {
 	struct zynqmp_qspi *xqspi = spi_master_get_devdata(qspi->master);
 	u32 genfifoentry = GQSPI_GENFIFO_CS_LOWER | GQSPI_GENFIFO_BUS_LOWER;
@@ -1172,7 +1172,7 @@ static int zynqmp_qspi_panic_start_transfer(struct spi_device *qspi, struct spi_
 		genfifoentry |= transfer_len;
 		zynqmp_gqspi_write(xqspi, GQSPI_GEN_FIFO_OFST, genfifoentry);
 	} else {
-		int tempcount = transfer_len;
+		u32 tempcount = transfer_len;
 		u32 exponent = 8;
 		u8 imm_data = tempcount & GQSPI_GENFIFO_IMM_DATA_MASK;
 		tempcount &= ~GQSPI_GENFIFO_IMM_DATA_MASK;
@@ -1214,17 +1214,17 @@ static int zynqmp_qspi_panic_start_transfer(struct spi_device *qspi, struct spi_
 			continue;
 		}
 		if (!xqspi->bytes_to_transfer && !xqspi->bytes_to_receive &&
-		    (statusreg & GQSPI_IRQ_MASK) == GQSPI_IRQ_MASK) {
+			(statusreg & GQSPI_IRQ_MASK) == GQSPI_IRQ_MASK) {
 				return 0;
 		}
 		timeout--;
 		cpu_relax();
 	}
-	dev_err(xqspi->dev, "transfer timed out\n");
+	dev_err(xqspi->dev, "[mtdoops]: transfer timed out\n");
 	return -ETIMEDOUT;
 }
 
-static int zynqmp_qspi_panic_transfer(struct spi_device *qspi, struct spi_transfer *xfers, unsigned int nxfers)
+static int zynqmp_gqspi_panic_transfer(struct spi_device *qspi, struct spi_transfer *xfers, unsigned int nxfers)
 {
 	unsigned int i;
 	int ret, cs_ret;
@@ -1232,12 +1232,12 @@ static int zynqmp_qspi_panic_transfer(struct spi_device *qspi, struct spi_transf
 	if (!nxfers)
 		return -EINVAL;
 
-	ret = zynqmp_qspi_panic_chipselect(qspi, false);
+	ret = zynqmp_gqspi_panic_chipselect(qspi, false);
 
 	for (i = 0; i < nxfers && !ret; i++)
-		ret = zynqmp_qspi_panic_start_transfer(qspi, &xfers[i]);
-
-	cs_ret = zynqmp_qspi_panic_chipselect(qspi, true);
+		ret = zynqmp_gqspi_panic_start_transfer(qspi, &xfers[i]);
+	
+	cs_ret = zynqmp_gqspi_panic_chipselect(qspi, true);
 
 	return ret ? ret : cs_ret;
 }
@@ -1247,42 +1247,79 @@ int zynqmp_gqspi_panic_exec_op(struct spi_mem *mem, struct spi_mem_op *op)
 	struct spi_device *qspi = mem->spi;
 	struct spi_transfer xfers[3] = {};
 	u8 tmpbuf[8];
-	unsigned int xferops = 0;
+	unsigned int xferpos = 0;
 	unsigned int i;
 
 	tmpbuf[0] = op->cmd.opcode;
-	xfers[xferops].tx_buf = tmpbuf;
-	xfers[xferops].len = sizeof(op->cmd.opcode);
-	xfers[xferops].tx_nbits = op->cmd.buswidth;
-	xferops++;
+	xfers[xferpos].tx_buf = tmpbuf;
+	xfers[xferpos].len = sizeof(op->cmd.opcode);
+	xfers[xferpos].tx_nbits = op->cmd.buswidth;
+	xferpos++;
 
 	if (op->addr.nbytes) {
-		for (i = 0; i < op->addr.nbytes; i++)
+		for (i = 0; i < op->addr.nbytes; i++) {
 			tmpbuf[i + 1] = op->addr.val >> (8 * (op->addr.nbytes - 1 - i));
-		xfers[xferops].tx_buf = tmpbuf + 1;
-		xfers[xferops].len = op->addr.nbytes;
-		xfers[xferops].tx_nbits = op->addr.buswidth;
-		xferops++; 
+		}
+		xfers[xferpos].tx_buf = tmpbuf + 1;
+		xfers[xferpos].len = op->addr.nbytes;
+		xfers[xferpos].tx_nbits = op->addr.buswidth;
+		xferpos++;
 	}
 
 	if (op->data.nbytes) {
 		if (op->data.dir == SPI_MEM_DATA_IN) {
-			xfers[xferops].rx_buf = op->data.buf.in;
-			xfers[xferops].rx_nbits = op->data.buswidth;
+			xfers[xferpos].rx_buf = op->data.buf.in;
+			xfers[xferpos].rx_nbits = op->data.buswidth;
 		} else {
-			xfers[xferops].tx_buf = op->data.buf.out;
-			xfers[xferops].tx_nbits = op->data.buswidth;
+			xfers[xferpos].tx_buf = op->data.buf.out;
+			xfers[xferpos].tx_nbits = op->data.buswidth;
 		}
-		xfers[xferops].len = op->data.nbytes;
-		xferops++;
+		xfers[xferpos].len = op->data.nbytes;
+		xferpos++;
 	}
 
-	return zynqmp_qspi_panic_transfer(qspi, xfers, xferops);
+	return zynqmp_gqspi_panic_transfer(qspi, xfers, xferpos);
 }
 
 int zynqmp_gqspi_panic_begin(struct spi_device *spi)
 {
-	
+	struct spi_master *master = spi->master;
+	struct zynqmp_qspi *xqspi;
+	u32 config_reg, status_reg, dma_status;
+	unsigned int i;
+	int ret;
+
+	if (!master->running || master->busy || master->idling) {
+		printk(KERN_ERR "[mtdoops]: controller is busy\n");
+		return -EBUSY;
+	}
+	xqspi = spi_master_get_devdata(master);
+	if (!pm_runtime_active(xqspi->dev)) {
+		printk(KERN_ERR "spi clock is disabled\n");
+		return -EHOSTDOWN;
+	}
+	for (i = 0; i < 1000; i++) {
+		dma_status = zynqmp_gqspi_read(xqspi, GQSPI_QSPIDMA_DST_STS_OFST);
+		status_reg = zynqmp_gqspi_read(xqspi, GQSPI_ISR_OFST);
+		if (!(dma_status & GQSPI_QSPIDMA_DST_STS_BUSY_MASK) && 
+			(status_reg & GQSPI_IRQ_MASK) == GQSPI_IRQ_MASK)
+			break;
+		cpu_relax();
+	}
+	if (i == 1000) {
+		printk(KERN_ERR "[mtdoops]: DMA is busy\n");
+		return -ETIMEDOUT;
+	}
+	zynqmp_gqspi_write(xqspi, GQSPI_IDR_OFST, GQSPI_IDR_ALL_MASK);
+	zynqmp_gqspi_write(xqspi, GQSPI_QSPIDMA_DST_I_DIS_OFST, GQSPI_QSPIDMA_DST_INTR_ALL_MASK);
+	zynqmp_gqspi_write(xqspi, GQSPI_EN_OFST, 0);
+	config_reg = zynqmp_gqspi_read(xqspi, GQSPI_CONFIG_OFST);
+	config_reg &= ~GQSPI_CFG_MODE_EN_MASK;
+	config_reg |= GQSPI_CFG_GEN_FIFO_START_MODE_MASK;
+	zynqmp_gqspi_write(xqspi, GQSPI_CONFIG_OFST, config_reg);
+	xqspi->mode = GQSPI_MODE_IO;
+	zynqmp_gqspi_write(xqspi, GQSPI_EN_OFST, GQSPI_EN_MASK);
+	return 0;
 }
 
 /**
@@ -1501,6 +1538,7 @@ static int zynqmp_qspi_probe(struct platform_device *pdev)
 	pm_runtime_set_autosuspend_delay(&pdev->dev, SPI_AUTOSUSPEND_TIMEOUT);
 	pm_runtime_set_active(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
+	pm_runtime_forbid(&pdev->dev);
 
 	if (of_property_read_bool(pdev->dev.of_node, "has-io-mode"))
 		xqspi->io_mode = true;
@@ -1508,8 +1546,8 @@ static int zynqmp_qspi_probe(struct platform_device *pdev)
 	/* QSPI controller initializations */
 	zynqmp_qspi_init_hw(xqspi);
 
-	pm_runtime_mark_last_busy(&pdev->dev);
-	pm_runtime_put_autosuspend(&pdev->dev);
+	// pm_runtime_mark_last_busy(&pdev->dev);
+	// pm_runtime_put_autosuspend(&pdev->dev);
 
 	xqspi->irq = platform_get_irq(pdev, 0);
 	if (xqspi->irq <= 0) {

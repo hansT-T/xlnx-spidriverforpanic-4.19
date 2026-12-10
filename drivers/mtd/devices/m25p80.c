@@ -27,177 +27,143 @@
 #include <linux/spi/spi-mem.h>
 #include <linux/spi/flash.h>
 #include <linux/mtd/spi-nor.h>
+
+#include <linux/atomic.h>
 #include <linux/firmware/xlnx-zynqmp.h>
-#include <linux/delay.h>
 
 struct m25p {
 	struct spi_mem		*spimem;
 	struct spi_nor		spi_nor;
-	atomic_t		panic_writing;
+	atomic_t panic_writing;
 };
 
-static int m25p80_panic_read_reg(struct spi_nor *nor, u8 code, u8 *val,
-				 int len)
+static int m25p80_panic_read_reg(struct spi_nor *nor, u8 code, u8 *val, int len)
 {
 	struct m25p *flash = nor->priv;
-	struct spi_mem_op op = SPI_MEM_OP(
-		SPI_MEM_OP_CMD(code, 1),
-		SPI_MEM_OP_NO_ADDR,
-		SPI_MEM_OP_NO_DUMMY,
-		SPI_MEM_OP_DATA_IN(len, val, 1));
-
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(code, 1),
+						SPI_MEM_OP_NO_ADDR,
+						SPI_MEM_OP_NO_DUMMY,
+						SPI_MEM_OP_DATA_IN(len, val, 1));
 	return zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
 }
 
-static int m25p80_panic_write_reg(struct spi_nor *nor, u8 opcode, u8 *buf,
-				  int len)
+static int m25p80_panic_write_reg(struct spi_nor *nor, u8 opcode, u8 *buf, int len)
 {
 	struct m25p *flash = nor->priv;
-	struct spi_mem_op op = SPI_MEM_OP(
-		SPI_MEM_OP_CMD(opcode, 1),
-		SPI_MEM_OP_NO_ADDR,
-		SPI_MEM_OP_NO_DUMMY,
-		SPI_MEM_OP_DATA_OUT(len, buf, 1));
-
-	return zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(opcode, 1),
+					  SPI_MEM_OP_NO_ADDR,
+					  SPI_MEM_OP_NO_DUMMY,
+					  SPI_MEM_OP_DATA_OUT(len, buf, 1));
+	return zynqmp_gqspi_panic_exec_op(flash->spimem, &op);	
 }
 
-static ssize_t m25p80_panic_read(struct spi_nor *nor, loff_t from,
-				 size_t len, u8 *buf)
+static ssize_t m25p80_panic_read(struct spi_nor *nor, loff_t from, size_t len, u_char *buf)
 {
 	struct m25p *flash = nor->priv;
-	struct spi_mem_op op = SPI_MEM_OP(
-		SPI_MEM_OP_CMD(SPINOR_OP_READ_4B, 1),
-		SPI_MEM_OP_ADDR(4, from, 1),
-		SPI_MEM_OP_NO_DUMMY,
-		SPI_MEM_OP_DATA_IN(len, buf, 1));
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(SPINOR_OP_READ_4B, 1),
+						SPI_MEM_OP_ADDR(4, from, 1),
+						SPI_MEM_OP_NO_DUMMY,
+						SPI_MEM_OP_DATA_IN(len, buf, 1));
 	int ret;
-
 	ret = zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
 	if (ret)
 		return ret;
-
 	return len;
 }
 
-static ssize_t m25p80_panic_write(struct spi_nor *nor, loff_t to,
-				  size_t len, const u8 *buf)
+static ssize_t m25p80_panic_write(struct spi_nor *nor, loff_t to, size_t len, const u_char *buf)
 {
 	struct m25p *flash = nor->priv;
-	struct spi_mem_op op = SPI_MEM_OP(
-		SPI_MEM_OP_CMD(SPINOR_OP_PP_4B, 1),
-		SPI_MEM_OP_ADDR(4, to, 1),
-		SPI_MEM_OP_NO_DUMMY,
-		SPI_MEM_OP_DATA_OUT(len, buf, 1));
+	struct spi_mem_op op = SPI_MEM_OP(SPI_MEM_OP_CMD(SPINOR_OP_PP_4B, 1),
+						SPI_MEM_OP_ADDR(4, to, 1),
+						SPI_MEM_OP_NO_DUMMY,
+						SPI_MEM_OP_DATA_OUT(len, buf, 1));
 	int ret;
-
 	ret = zynqmp_gqspi_panic_exec_op(flash->spimem, &op);
 	if (ret)
 		return ret;
-
 	return len;
 }
 
 static int m25p80_panic_nor_write(struct mtd_info *mtd, loff_t to, size_t len,
-				 size_t *retlen, const u_char *buf)
+	size_t *retlen, const u_char *buf)
 {
 	struct spi_nor *nor = mtd->priv;
 	struct m25p *flash = nor->priv;
-	int ret;
-	size_t remaining = len;
-	size_t page_offset, chunk;
+	size_t remaining, chunk, page_offset;
 	u8 snor_status;
-	u8 verify[256];
-	ssize_t n;
+	ssize_t written;
 	unsigned int i;
+	int ret;
 
 	*retlen = 0;
 	if (!len)
 		return 0;
-	
-	if (!buf || to < 0 || to >= mtd->size || len > mtd->size - to)
+	if (!buf || to < 0 || to > mtd->size || len > mtd->size - to || !nor->page_size) {
+		dev_err(nor->dev, "[mtdoops]: panic writing address overflow\n");
 		return -EINVAL;
-	
-	if (atomic_cmpxchg(&flash->panic_writing, 0, 1)) {
-		dev_err(&nor->dev, "panic write already in progress\n");
+	}
+	if (mutex_is_locked(&nor->lock) || atomic_cmpxchg(&flash->panic_writing, 0, 1)) {
+		dev_err(nor->dev, "[mtdoops]: flash is already writing\n");
 		return -EBUSY;
 	}
-
 	ret = zynqmp_gqspi_panic_begin(nor->spi);
-
+	if (ret) {
+		dev_err(nor->dev, "[mtdoops]: prepare for panic writing failed: %d\n", ret);
+		goto out;
+	}
 	ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
 	if (ret) {
-		dev_err(&nor->dev, "error %d reading status register\n", ret);
+		dev_err(nor->dev, "[mtdoops]: read snor status failed: %d\n", ret);
 		goto out;
 	}
 	if (snor_status & SR_WIP) {
-		dev_err(&nor->dev, "flash is busy, cannot write\n");
+		dev_err(nor->dev, "[mtdoops]: flash is busy, can't start write\n");
 		ret = -EBUSY;
 		goto out;
 	}
-
+	remaining = len;
 	while (remaining) {
 		page_offset = to % nor->page_size;
 		chunk = min_t(size_t, remaining, nor->page_size - page_offset);
-		
 		ret = m25p80_panic_write_reg(nor, SPINOR_OP_WREN, &snor_status, 0);
 		if (ret) {
-			dev_err(&nor->dev, "error %d enabling write\n", ret);
+			dev_err(nor->dev, "[mtdoops]: write enable failed: %d\n", ret);
 			goto out;
 		}
-		ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
-		if (ret) {
-			dev_err(&nor->dev, "error %d reading status register\n", ret);
+		ret = m25p80_panic_write(nor, to, chunk, buf);
+		if (ret < 0) {
+			dev_err(nor->dev, "[mtdoops]: panic writing failed: %d\n", ret);
 			goto out;
 		}
-		if (!(snor_status & SR_WEL)) {
-			dev_err(&nor->dev, "error %d enabling write\n", ret);
-			ret = -EIO;
-			goto out;
-		}
-
-		n = m25p80_panic_write(nor, to, chunk, buf);
-		if (n != (ssize_t)chunk) {
-			ret = n < 0 ? n : -EIO;
-			goto out;
-		}
+		written = ret;
 		for (i = 0; i < 200; i++) {
 			ret = m25p80_panic_read_reg(nor, SPINOR_OP_RDSR, &snor_status, 1);
-			if (ret)
+			if (ret) {
+				dev_err(nor->dev, "[mtdoops]: read snor status failed: %d\n", ret);
 				goto out;
-
+			}
 			if (!(snor_status & SR_WIP))
 				break;
-
 			udelay(10);
 		}
 		if (i == 200) {
+			dev_err(nor->dev, "[mtdoops]: panic writing timeout\n");
 			ret = -ETIMEDOUT;
 			goto out;
 		}
-
-		n = m25p80_panic_read(nor, to, chunk, verify);
-		if (n < 0) {
-			ret = n;
-			goto out;
-		}
-
-		if (n != (ssize_t)chunk) {
+		if (written != (ssize_t)chunk) {
+			dev_err(nor->dev, "[mtdoops]: panic writing mismatch\n");
 			ret = -EIO;
 			goto out;
 		}
-
-		if (memcmp(verify, buf, chunk) != 0) {
-			ret = -EIO;
-			goto out;
-		}
-
-		*retlen += chunk;
-		remaining -= chunk;
-		to += chunk;
-		buf += chunk;
+		*retlen += written;
+		remaining -= written;
+		to += written;
+		buf += written;
 	}
 	ret = 0;
+
 out:
 	atomic_set(&flash->panic_writing, 0);
 	return ret;
