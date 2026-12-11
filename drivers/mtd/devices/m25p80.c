@@ -382,7 +382,7 @@ static int m25p_probe(struct spi_mem *spimem)
 	ret = spi_nor_scan(nor, flash_name, &hwcaps);
 	if (ret)
 		return ret;
-
+	nor->mtd._panic_write = m25p80_panic_nor_write;
 	return mtd_device_register(&nor->mtd, data ? data->parts : NULL,
 				   data ? data->nr_parts : 0);
 }

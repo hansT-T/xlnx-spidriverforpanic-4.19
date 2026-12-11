@@ -213,6 +213,9 @@ static void mtdoops_write(struct mtdoops_context *cxt, int panic)
 	if (retlen != record_size || ret < 0)
 		printk(KERN_ERR "mtdoops: write failure at %ld (%td of %ld written), error %d\n",
 		       cxt->nextpage * record_size, retlen, record_size, ret);
+	else
+		printk(KERN_DEBUG "mtdoops: wrote %ld bytes at %ld\n",
+		       retlen, cxt->nextpage * record_size);
 	mark_page_used(cxt, cxt->nextpage);
 	memset(cxt->oops_buf, 0xff, record_size);
 
